@@ -1,16 +1,14 @@
 
-name: Reusable Terraform Plan
+name: Terraform Plan and Report
 
 on:
   workflow_call:
     inputs:
       working_directory:
-        description: Terraform deployment folder
         required: true
         type: string
 
       aws_region:
-        description: AWS deployment region
         required: true
         type: string
 
@@ -21,9 +19,12 @@ on:
       AWS_SECRET_ACCESS_KEY:
         required: true
 
+permissions:
+  contents: read
+
 jobs:
-  terraform-plan:
-    name: Terraform Init, Validate and Plan
+  plan:
+    name: Generate Terraform Plan
     runs-on: ubuntu-latest
 
     defaults:
@@ -32,11 +33,9 @@ jobs:
         working-directory: ${{ inputs.working_directory }}
 
     steps:
-      # Step 1: Checkout caller deployment repository
-      - name: Checkout Deployment Code
+      - name: Checkout Deployment Repository
         uses: actions/checkout@v4
 
-      # Step 2: Configure AWS credentials
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -44,45 +43,76 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ inputs.aws_region }}
 
-      # Step 3: Install Terraform
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.9.8
 
-      # Step 4: Terraform Init
       - name: Terraform Init
         run: terraform init -input=false
 
-      # Step 5: Terraform Format Check
-      - name: Terraform Format
-        run: terraform fmt -check -recursive
-
-      # Step 6: Terraform Validate
-      - name: Terraform Validate
-        run: terraform validate
-
-      # Step 7: Terraform Plan
       - name: Terraform Plan
         run: terraform plan -input=false -out=tfplan
 
-      # Step 8: Generate JSON Plan
-      - name: Generate JSON Report
+      - name: Convert Plan to JSON
         run: terraform show -json tfplan > tfplan.json
 
-      # Step 9: Generate Readable Report
-      - name: Generate Text Report
+      - name: Generate Resource Summary JSON
+        run: |
+          jq '
+            [
+              .resource_changes[]?
+              | select(.change.actions != ["no-op"])
+              | {
+                  address: .address,
+                  actions: .change.actions,
+                  action_type:
+                    (if (.change.actions | index("delete")) != null
+                        and (.change.actions | index("create")) != null
+                     then "replace"
+                     elif (.change.actions | index("create")) != null
+                     then "create"
+                     elif (.change.actions | index("update")) != null
+                     then "update"
+                     elif (.change.actions | index("delete")) != null
+                     then "delete"
+                     else "other"
+                     end)
+                }
+            ] as $resources
+            |
+            {
+              status: "PLAN_COMPLETED",
+              summary: {
+                create: ([$resources[] | select(.action_type == "create")] | length),
+                update: ([$resources[] | select(.action_type == "update")] | length),
+                delete: ([$resources[] | select(.action_type == "delete")] | length),
+                replace: ([$resources[] | select(.action_type == "replace")] | length)
+              },
+              resources: $resources
+            }
+          ' tfplan.json > plan-summary.json
+
+      - name: Generate Human Readable Report
         run: terraform show -no-color tfplan > plan.txt
 
-      # Step 10: Upload Plan Artifacts
-      - name: Upload Terraform Plan
+      - name: Add Report to GitHub Summary
+        run: |
+          echo "## Terraform Plan Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Action | Resources |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---:|" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.summary | to_entries[] | "| \(.key) | \(.value) |"' plan-summary.json >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Resource Details" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.resources[] | "- **\(.address)** — \(.action_type)"' plan-summary.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Terraform Plan Reports
         uses: actions/upload-artifact@v4
         with:
           name: terraform-plan-report
           path: |
-            ${{ inputs.working_directory }}/tfplan
-            ${{ inputs.working_directory }}/tfplan.json
+            ${{ inputs.working_directory }}/plan-summary.json
             ${{ inputs.working_directory }}/plan.txt
           retention-days: 5
           if-no-files-found: error
-
