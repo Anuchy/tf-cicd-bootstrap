@@ -1,1 +1,88 @@
 
+name: Reusable Terraform Plan
+
+on:
+  workflow_call:
+    inputs:
+      working_directory:
+        description: Terraform deployment folder
+        required: true
+        type: string
+
+      aws_region:
+        description: AWS deployment region
+        required: true
+        type: string
+
+    secrets:
+      AWS_ACCESS_KEY_ID:
+        required: true
+
+      AWS_SECRET_ACCESS_KEY:
+        required: true
+
+jobs:
+  terraform-plan:
+    name: Terraform Init, Validate and Plan
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+
+    steps:
+      # Step 1: Checkout caller deployment repository
+      - name: Checkout Deployment Code
+        uses: actions/checkout@v4
+
+      # Step 2: Configure AWS credentials
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ inputs.aws_region }}
+
+      # Step 3: Install Terraform
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      # Step 4: Terraform Init
+      - name: Terraform Init
+        run: terraform init -input=false
+
+      # Step 5: Terraform Format Check
+      - name: Terraform Format
+        run: terraform fmt -check -recursive
+
+      # Step 6: Terraform Validate
+      - name: Terraform Validate
+        run: terraform validate
+
+      # Step 7: Terraform Plan
+      - name: Terraform Plan
+        run: terraform plan -input=false -out=tfplan
+
+      # Step 8: Generate JSON Plan
+      - name: Generate JSON Report
+        run: terraform show -json tfplan > tfplan.json
+
+      # Step 9: Generate Readable Report
+      - name: Generate Text Report
+        run: terraform show -no-color tfplan > plan.txt
+
+      # Step 10: Upload Plan Artifacts
+      - name: Upload Terraform Plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan-report
+          path: |
+            ${{ inputs.working_directory }}/tfplan
+            ${{ inputs.working_directory }}/tfplan.json
+            ${{ inputs.working_directory }}/plan.txt
+          retention-days: 5
+          if-no-files-found: error
+
